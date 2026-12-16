@@ -3,6 +3,7 @@
 DOMAIN = "liquipedia"
 
 # Configuration
+CONF_DISABLE_GLOBALS = "disable_globals"
 CONF_GAME = "game"
 CONF_MODE = "mode"
 CONF_TEAM_FILTER = "team_filter"

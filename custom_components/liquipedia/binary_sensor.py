@@ -8,13 +8,10 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import LiquipediaConfigEntry
-from .const import DOMAIN
-from .coordinator import LiquipediaDataUpdateCoordinator
+from .entity import LiquipediaMatchEntity
 
 PARALLEL_UPDATES = 0
 
@@ -25,39 +22,29 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Liquipedia binary sensor platform."""
-    async_add_entities(
-        [LiquipediaMatchRunningBinarySensor(config_entry.runtime_data, config_entry)],
+    coordinator = config_entry.runtime_data
+    entities = [LiquipediaMatchRunningBinarySensor(coordinator, config_entry)]
+    entities.extend(
+        LiquipediaMatchRunningBinarySensor(coordinator, config_entry, roster)
+        for roster in coordinator.rosters
     )
+    async_add_entities(entities)
 
 
-class LiquipediaMatchRunningBinarySensor(
-    CoordinatorEntity[LiquipediaDataUpdateCoordinator], BinarySensorEntity
-):
+class LiquipediaMatchRunningBinarySensor(LiquipediaMatchEntity, BinarySensorEntity):
     """Binary sensor reporting an explicitly live Liquipedia match."""
 
-    def __init__(
-        self,
-        coordinator: LiquipediaDataUpdateCoordinator,
-        config_entry: LiquipediaConfigEntry,
-    ) -> None:
-        """Initialize the binary sensor."""
-        super().__init__(coordinator)
-        self._attr_name = f"{coordinator.label} Match Running"
-        self._attr_unique_id = f"{config_entry.entry_id}_match_running"
-        self._attr_device_class = BinarySensorDeviceClass.RUNNING
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, config_entry.entry_id)},
-            name=f"Liquipedia {coordinator.label}",
-            manufacturer="Liquipedia",
-            model=coordinator.label,
-        )
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
+    _suffix = "match_running"
+    _match_name = "Match Running"
 
     @property
     def _current_match(self) -> dict[str, Any] | None:
         """Return the match Liquipedia explicitly marks as live."""
-        if self.coordinator.data is None:
+        snapshot = self.coordinator.snapshot_for(self._roster)
+        if snapshot is None:
             return None
-        for match in reversed(self.coordinator.data.matches):
+        for match in reversed(snapshot.matches):
             if match.get("status") == "live":
                 return match
         return None
@@ -67,7 +54,8 @@ class LiquipediaMatchRunningBinarySensor(
         """Return whether a match is currently running."""
         if self._current_match is not None:
             return True
-        if self.coordinator.data is None or self.coordinator.data.unavailable_games:
+        snapshot = self.coordinator.snapshot_for(self._roster)
+        if snapshot is None or (self._roster is None and snapshot.unavailable_games):
             return None
         return False
 
@@ -75,7 +63,7 @@ class LiquipediaMatchRunningBinarySensor(
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return the current match details."""
         match = self._current_match
-        attributes = self.coordinator.match_attributes(match)
+        attributes = self.coordinator.match_attributes(match, self._roster)
         if match is None:
             return attributes or None
         attributes.update(
