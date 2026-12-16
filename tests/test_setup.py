@@ -145,3 +145,117 @@ async def test_manual_schedule_alias_aborts_against_legacy_entry(hass, legacy_en
     assert result["reason"] == "already_configured"
     assert hass.config_entries.async_entries(DOMAIN) == [legacy_entry]
     assert await hass.config_entries.async_unload(legacy_entry.entry_id)
+
+
+def _team_entry(pages, *, new=False):
+    """Build the persisted data of a new or pre-v1.4 team entry."""
+    data = {"mode": "team", "team_name": "Gentle Mates", "team_pages": pages}
+    if new:
+        data["disable_globals"] = True
+    return config_entries.ConfigEntry(
+        data=data,
+        discovery_keys=MappingProxyType({}),
+        domain=DOMAIN,
+        minor_version=1,
+        options=None,
+        source=config_entries.SOURCE_USER,
+        subentries_data=None,
+        title="Gentle Mates",
+        unique_id="team_gentle mates",
+        version=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_team_upgrade_preserves_registry_and_removes_only_deselected_pages(hass):
+    """Reconfigure an existing team, keeping custom IDs and one device."""
+    entry = _team_entry({"valorant": "Gentle Mates", "rocketleague": "Gentle Mates"})
+    registry = entity_registry.async_get(hass)
+    legacy = registry.async_get_or_create(
+        "sensor", DOMAIN, f"{entry.entry_id}_upcoming_match",
+        suggested_object_id="my_old_match",
+    )
+
+    def entities():
+        return {
+            entity.unique_id: entity.entity_id
+            for entity in entity_registry.async_entries_for_config_entry(registry, entry.entry_id)
+        }
+
+    with (
+        patch("custom_components.liquipedia.coordinator.LiquipediaAPI") as api,
+        patch("custom_components.liquipedia.config_flow.LiquipediaAPI") as lookup,
+    ):
+        api.return_value.get_team_matches = AsyncMock(return_value=[])
+        lookup.return_value.search_teams = AsyncMock(return_value=["Gentle Mates", "Gentle Mates GC"])
+        await hass.config_entries.async_add(entry)
+        await hass.async_block_till_done()
+        original = entities()
+        assert len(original) == 6
+        assert original[legacy.unique_id] == "sensor.my_old_match"
+        assert hass.states.get(legacy.entity_id).state == STATE_UNKNOWN
+        assert hass.states.get(legacy.entity_id).name == "Liquipedia Gentle Mates Upcoming Match"
+        assert api.return_value.get_team_matches.await_count == 2
+
+        for selected in (["Gentle Mates GC", "Gentle Mates"], ["Gentle Mates"]):
+            flow = await hass.config_entries.options.async_init(entry.entry_id)
+            configure = hass.config_entries.options.async_configure
+            await configure(flow["flow_id"], {"games": ["valorant", "rocketleague"]})
+            await configure(flow["flow_id"], {"team_match": selected})
+            result = await configure(flow["flow_id"], {"team_match": ["Gentle Mates"]})
+            assert result["type"] is FlowResultType.CREATE_ENTRY
+            await hass.async_block_till_done()
+            current = entities()
+            assert original.items() <= current.items()
+            assert len(current) == 4 + 2 * len(selected)
+            assert len({registry.async_get(e).device_id for e in current.values()}) == 1
+        assert api.return_value.get_team_matches.await_count == 7
+
+        # A source outage during reload must not keep a deselected game registered.
+        api.return_value.get_team_matches.side_effect = TimeoutError
+        flow = await hass.config_entries.options.async_init(entry.entry_id)
+        await configure(flow["flow_id"], {"games": ["valorant"]})
+        await configure(flow["flow_id"], {"team_match": ["Gentle Mates"]})
+        await hass.async_block_till_done()
+        assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+        assert len(entities()) == 4
+        assert entities().items() <= original.items()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_new_team_exposes_independent_rosters_and_optional_globals(hass):
+    """A failed GC page leaves the main roster and Rocket League usable."""
+    entry = _team_entry(
+        {"valorant": ["Gentle Mates", "Gentle Mates GC"], "rocketleague": ["Gentle Mates"]},
+        new=True,
+    )
+    date = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
+
+    async def matches(page):
+        if page == "Gentle Mates GC":
+            raise TimeoutError
+        return [{"date": date, "title": "Mates vs Two", "team1": page, "team2": "Two"}]
+
+    with patch("custom_components.liquipedia.coordinator.LiquipediaAPI") as api:
+        fetch = api.return_value.get_team_matches = AsyncMock(side_effect=matches)
+        await hass.config_entries.async_add(entry)
+        await hass.async_block_till_done()
+        assert fetch.await_count == 3
+        registry = entity_registry.async_get(hass)
+        registered = entity_registry.async_entries_for_config_entry(registry, entry.entry_id)
+        assert len(registered) == 8
+        assert {e.original_name for e in registered if e.disabled_by} == {
+            "Upcoming Match", "Match Running"
+        }
+        active = {e.original_name: hass.states.get(e.entity_id) for e in registered if not e.disabled_by}
+        assert len(active) == 6
+        assert active["Valorant Upcoming Match"].state == date.isoformat()
+        assert active["Rocket League Match Running"].state == STATE_OFF
+        assert active["Valorant GC Upcoming Match"].state == STATE_UNAVAILABLE
+        assert active["Valorant GC Match Running"].state == STATE_UNAVAILABLE
+        fetch.side_effect = None
+        fetch.return_value = []
+        await entry.runtime_data.async_refresh()
+        assert hass.states.get(active["Valorant GC Match Running"].entity_id).state == STATE_OFF
+    assert await hass.config_entries.async_unload(entry.entry_id)

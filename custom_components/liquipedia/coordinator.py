@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -28,6 +29,7 @@ from .const import (
     LIQUIPEDIA_BASE_URL,
     MODE_TEAM,
 )
+from .rosters import RosterKey, normalize_pages
 
 _LOGGER = logging.getLogger(__name__)
 _SOURCE_ERRORS = (aiohttp.ClientError, TimeoutError, ValueError)
@@ -41,11 +43,30 @@ def _team_key(title: str) -> str:
 
 @dataclass(frozen=True)
 class MatchSnapshot:
-    """The most recent successful data and which games failed to refresh."""
+    """The most recent successful data and which sources failed to refresh."""
 
     matches: tuple[dict[str, Any], ...]
     updated_at: datetime
     unavailable_games: tuple[str, ...] = ()
+    unavailable_pages: tuple[RosterKey, ...] = ()
+    roster_matches: dict[RosterKey, tuple[dict[str, Any], ...]] = field(default_factory=dict)
+
+
+def _merge_team_matches(matches: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Sort matches and retain the strongest explicit state for duplicates."""
+    merged = {}
+    for match in matches:
+        key = (
+            match["game"],
+            match.get("tournament_page") or match.get("tournament"),
+            match["date"],
+            frozenset((_team_key(match["team1"]), _team_key(match["team2"]))),
+        )
+        previous = merged.get(key)
+        priority = _STATUS_PRIORITY.get(match.get("status"), 0)
+        if previous is None or priority > _STATUS_PRIORITY.get(previous.get("status"), 0):
+            merged[key] = match
+    return tuple(sorted(merged.values(), key=lambda match: (match["date"], match["game"])))
 
 
 class LiquipediaDataUpdateCoordinator(DataUpdateCoordinator[MatchSnapshot]):
@@ -57,8 +78,12 @@ class LiquipediaDataUpdateCoordinator(DataUpdateCoordinator[MatchSnapshot]):
         self.tournament = config.get(CONF_TOURNAMENT, "")
         self._team_filter = _team_key(config.get(CONF_TEAM_FILTER) or "")
         session = async_get_clientsession(hass)
+        self.rosters: tuple[RosterKey, ...] = ()
         if self.team_mode:
-            self._team_pages: dict[str, str] = config[CONF_TEAM_PAGES]
+            self._team_pages = normalize_pages(config[CONF_TEAM_PAGES])
+            self.rosters = tuple(
+                (game, page) for game, pages in self._team_pages.items() for page in pages
+            )
             self.label = config[CONF_TEAM_NAME]
             self._clients = {
                 game: LiquipediaAPI(game, session) for game in self._team_pages
@@ -93,59 +118,86 @@ class LiquipediaDataUpdateCoordinator(DataUpdateCoordinator[MatchSnapshot]):
         return MatchSnapshot(tuple(matches), dt_util.utcnow())
 
     async def _async_update_team(self) -> MatchSnapshot:
+        if not self.rosters:
+            raise UpdateFailed("No Liquipedia team pages configured")
         results = await asyncio.gather(
-            *(client.get_team_matches(self._team_pages[game]) for game, client in self._clients.items()),
+            *(self._async_update_team_game(game, pages) for game, pages in self._team_pages.items()),
             return_exceptions=True,
         )
-        matches = {}
-        unavailable = []
-        for game, result in zip(self._clients, results, strict=True):
-            if isinstance(result, _SOURCE_ERRORS):
-                unavailable.append(game)
-                _LOGGER.debug("Could not refresh Liquipedia for %s: %s", game, result)
-                continue
+        roster_matches = {}
+        for result in results:
             if isinstance(result, BaseException):
                 raise result
-            for match in result:
-                key = (
-                    game,
-                    match.get("tournament_page") or match.get("tournament"),
-                    match["date"],
-                    frozenset((_team_key(match["team1"]), _team_key(match["team2"]))),
-                )
-                previous = matches.get(key)
-                priority = _STATUS_PRIORITY.get(match.get("status"), 0)
-                if previous is None or priority > _STATUS_PRIORITY.get(previous.get("status"), 0):
-                    matches[key] = {**match, "game": game}
-
-        if len(unavailable) == len(self._clients):
-            raise UpdateFailed(f"Could not refresh Liquipedia for {', '.join(unavailable)}")
+            roster_matches.update(result)
+        unavailable_pages = tuple(roster for roster in self.rosters if roster not in roster_matches)
+        unavailable_games = tuple(dict.fromkeys(game for game, _ in unavailable_pages))
+        if not roster_matches:
+            sources = ", ".join(f"{game}/{page}" for game, page in unavailable_pages)
+            raise UpdateFailed(f"Could not refresh Liquipedia for {sources}")
         return MatchSnapshot(
-            tuple(sorted(matches.values(), key=lambda match: (match["date"], match["game"]))),
+            _merge_team_matches(match for matches in roster_matches.values() for match in matches),
             dt_util.utcnow(),
-            tuple(unavailable),
+            unavailable_games=unavailable_games,
+            unavailable_pages=unavailable_pages,
+            roster_matches=roster_matches,
         )
 
-    def match_attributes(self, match: dict[str, Any] | None) -> dict[str, Any]:
-        """Show Liquipedia attribution and, for teams, coverage across games."""
+    async def _async_update_team_game(
+        self, game: str, pages: list[str]
+    ) -> dict[RosterKey, tuple[dict[str, Any], ...]]:
+        # Queue at most one parse per wiki for this refresh. Large roster lists
+        # can then make progress within the API's bounded host-wide parse wait.
+        client = self._clients[game]
+        roster_matches = {}
+        for page in pages:
+            try:
+                matches = await client.get_team_matches(page)
+            except _SOURCE_ERRORS as exception:
+                _LOGGER.debug("Could not refresh Liquipedia for %s/%s: %s", game, page, exception)
+                continue
+            roster_matches[game, page] = _merge_team_matches(
+                {**match, "game": game, "team_page": page} for match in matches
+            )
+        return roster_matches
+
+    def snapshot_for(self, roster: RosterKey | None) -> MatchSnapshot | None:
+        """Return the global snapshot or the successful snapshot for one roster."""
+        if roster is None:
+            return self.data
+        if self.data is None or not self.last_update_success:
+            return None
+        matches = self.data.roster_matches.get(roster)
+        if matches is None:
+            return None
+        return MatchSnapshot(matches, self.data.updated_at)
+
+    def match_attributes(
+        self, match: dict[str, Any] | None, roster: RosterKey | None = None
+    ) -> dict[str, Any]:
+        """Show Liquipedia attribution and coverage for the requested scope."""
         attributes: dict[str, Any] = {}
-        if self.team_mode and self.data is not None:
+        if self.team_mode and roster is None and self.data is not None:
             attributes.update(
                 data_complete=not self.data.unavailable_games,
                 unavailable_games=list(self.data.unavailable_games),
+                tracked_pages=[{"game": game, "page": page} for game, page in self.rosters],
+                unavailable_pages=[
+                    {"game": game, "page": page} for game, page in self.data.unavailable_pages
+                ],
             )
-        if match is not None:
-            if self.team_mode:
-                game = match["game"]
-                page = self._team_pages[game]
-                attributes.update(
-                    game=game,
-                    tournament=match.get("tournament"),
-                    opponent=match.get("opponent"),
-                )
-            else:
-                game = next(iter(self._clients))
-                page = self.tournament
-            slug = quote(page.replace(" ", "_"))
-            attributes.update(attribution="Data provided by Liquipedia", source_url=f"{LIQUIPEDIA_BASE_URL}/{game}/{slug}")
+        if self.team_mode:
+            if match is not None:
+                roster = match["game"], match["team_page"]
+                attributes.update(tournament=match.get("tournament"), opponent=match.get("opponent"))
+            if roster is None:
+                return attributes
+            game, page = roster
+            attributes.update(game=game, team_page=page)
+        elif match is not None:
+            game = next(iter(self._clients))
+            page = self.tournament
+        else:
+            return attributes
+        slug = quote(page.replace(" ", "_"))
+        attributes.update(attribution="Data provided by Liquipedia", source_url=f"{LIQUIPEDIA_BASE_URL}/{game}/{slug}")
         return attributes

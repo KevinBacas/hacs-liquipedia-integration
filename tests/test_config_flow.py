@@ -184,19 +184,19 @@ async def test_team_name_then_games_and_per_game_confirmation():
         }
         match_field = _field(result["data_schema"], "team_match")
         assert match_field.description is None
-        result = await flow.async_step_team_page({"team_match": "Unknown Team"})
+        result = await flow.async_step_team_page({"team_match": ["Unknown Team"]})
         assert result["errors"] == {"team_match": "invalid_team_page"}
-        result = await flow.async_step_team_page({"team_match": "Team Liquid Academy"})
+        result = await flow.async_step_team_page({"team_match": ["Team Liquid Academy"], "team_page": "Team_Liquid_Academy"})
         assert result["description_placeholders"]["game"] == "Counter-Strike"
         match_field = _field(result["data_schema"], "team_match")
-        assert match_field.description == {"suggested_value": "Team Liquid"}
-        result = await flow.async_step_team_page({"team_match": "Team Liquid"})
+        assert match_field.description == {"suggested_value": ["Team Liquid"]}
+        result = await flow.async_step_team_page({"team_match": ["Team Liquid"]})
         assert result["description_placeholders"]["game"] == "Rocket League"
         assert result["last_step"] is False
-        result = await flow.async_step_team_page({"team_match": "Team Liquid Rocket League"})
+        result = await flow.async_step_team_page({"team_match": ["Team Liquid Rocket League"]})
         assert result["description_placeholders"]["game"] == "Valorant"
         assert result["last_step"] is True
-        result = await flow.async_step_team_page({"team_match": "Team Liquid Valorant"})
+        result = await flow.async_step_team_page({"team_match": ["Team Liquid Valorant"]})
 
     for api in apis.values():
         api.search_teams.assert_awaited_once_with("Team Liquid")
@@ -205,11 +205,12 @@ async def test_team_name_then_games_and_per_game_confirmation():
         "mode": "team",
         "team_name": "Team Liquid",
         "team_pages": {
-            "leagueoflegends": "Team Liquid Academy",
-            "counterstrike": "Team Liquid",
-            "rocketleague": "Team Liquid Rocket League",
-            "valorant": "Team Liquid Valorant",
+            "leagueoflegends": ["Team Liquid Academy"],
+            "counterstrike": ["Team Liquid"],
+            "rocketleague": ["Team Liquid Rocket League"],
+            "valorant": ["Team Liquid Valorant"],
         },
+        "disable_globals": True,
     }
     flow.async_set_unique_id.assert_awaited_once_with("team_team liquid")
 
@@ -240,7 +241,27 @@ async def test_team_manual_page_resolves_redirect_and_recovers_from_error(discov
         result = await flow.async_step_team_page({"team_page": " Alias "})
 
     api.resolve_team.assert_awaited_with("Alias")
-    assert result["data"]["team_pages"] == {"counterstrike": "Canonical Team"}
+    assert result["data"]["team_pages"] == {"counterstrike": ["Canonical Team"]}
+
+
+@pytest.mark.asyncio
+async def test_team_can_add_multiple_manual_pages_when_search_fails():
+    flow = _flow()
+    api = SimpleNamespace(
+        search_teams=AsyncMock(side_effect=aiohttp.ClientError()),
+        resolve_team=AsyncMock(side_effect=["Gentle Mates", "Gentle Mates GC", "Gentle Mates"]),
+    )
+    await flow.async_step_team_name({"team_name": "Gentle Mates"})
+    with patch.object(flow, "_api_for_game", return_value=api):
+        result = await flow.async_step_team_games({"games": ["valorant"]})
+        assert result["errors"] == {"base": "cannot_search_team"}
+        result = await flow.async_step_team_page(
+            {"team_page": "Gentle_Mates\nGentle Mates GC\nGentle Mates\nGentle_Mates_GC"}
+        )
+    assert result["data"]["team_pages"] == {
+        "valorant": ["Gentle Mates", "Gentle Mates GC"]
+    }
+    assert api.resolve_team.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -249,9 +270,12 @@ async def test_team_options_replace_games_and_use_effective_existing_page():
         {
             "mode": "team",
             "team_name": "Team Liquid",
-            "team_pages": {"leagueoflegends": "Original name", "counterstrike": "Team Liquid"},
+            "team_pages": {
+                "leagueoflegends": ["Original name", "Team Liquid Academy"],
+                "counterstrike": "Team Liquid",
+            },
         },
-        {"team_pages": {"leagueoflegends": "Team Liquid"}},
+        {"team_pages": {"leagueoflegends": ["Team Liquid", "Team Liquid Academy"]}},
     )
     assert isinstance(flow, config_entries.OptionsFlowWithReload)
     result = await flow.async_step_init()
@@ -263,27 +287,31 @@ async def test_team_options_replace_games_and_use_effective_existing_page():
     )
     with patch.object(flow, "_api_for_game", return_value=api) as client:
         result = await flow.async_step_team_games({"games": ["leagueoflegends", "counterstrike"]})
-        client.assert_not_called()
+        assert client.call_args.args == ("leagueoflegends",)
         match_field = _field(result["data_schema"], "team_match")
-        assert match_field.description == {"suggested_value": "Team Liquid"}
+        assert match_field.description == {"suggested_value": ["Team Liquid", "Team Liquid Academy"]}
         result = await flow.async_step_team_page(
-            {"team_match": "Team Liquid", "team_page": "New page"}
+            {"team_match": ["Team Liquid", "Team Liquid Academy"]}
         )
         assert result["description_placeholders"]["game"] == "Counter-Strike"
         assert client.call_args.args == ("counterstrike",)
-        result = await flow.async_step_team_page({"team_match": "Team Liquid"})
+        result = await flow.async_step_team_page({"team_match": ["Team Liquid"]})
 
     assert result["data"] == {
         "team_pages": {
-            "leagueoflegends": "Team Liquid (organization)", "counterstrike": "Team Liquid"
+            "leagueoflegends": ["Team Liquid", "Team Liquid Academy"],
+            "counterstrike": ["Team Liquid"],
         },
     }
-    api.resolve_team.assert_awaited_once_with("New page")
-    api.search_teams.assert_awaited_once_with("Team Liquid")
+    api.resolve_team.assert_not_awaited()
+    assert api.search_teams.await_count == 2
 
-    result = await flow.async_step_team_games({"games": ["leagueoflegends"]})
-    result = await flow.async_step_team_page({"team_match": "Team Liquid"})
-    assert result["data"] == {"team_pages": {"leagueoflegends": "Team Liquid"}}
+    api.search_teams.side_effect = TimeoutError
+    with patch.object(flow, "_api_for_game", return_value=api):
+        result = await flow.async_step_team_games({"games": ["leagueoflegends"]})
+        assert result["errors"] == {"base": "cannot_search_team"}
+        result = await flow.async_step_team_page({"team_match": ["Team Liquid"]})
+    assert result["data"] == {"team_pages": {"leagueoflegends": ["Team Liquid"]}}
 
 
 @pytest.mark.asyncio
