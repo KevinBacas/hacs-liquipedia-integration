@@ -24,10 +24,13 @@
       },
       "team_page": {
         "title": "Confirm the team in {game}",
-        "description": "Confirm the Liquipedia team page for {team_name}. To use a different page, enter its title.",
+        "description": "Select one or more matching pages. You can also enter another page title to add it.",
         "data": {
-          "team_match": "Suggested team page",
-          "team_page": "Team page title"
+          "team_match": "Suggested team pages",
+          "team_page": "Add a page title"
+        },
+        "data_description": {
+          "team_page": "Enter one page title per line to add multiple pages."
         }
       },
       "tournament_game": {
@@ -93,10 +96,13 @@
       },
       "team_page": {
         "title": "Confirm the team in {game}",
-        "description": "Confirm the Liquipedia team page for {team_name}. To use a different page, enter its title.",
+        "description": "Select one or more matching pages. You can also enter another page title to add it.",
         "data": {
-          "team_match": "Suggested team page",
-          "team_page": "Team page title"
+          "team_match": "Suggested team pages",
+          "team_page": "Add a page title"
+        },
+        "data_description": {
+          "team_page": "Enter one page title per line to add multiple pages."
         }
       }
     },

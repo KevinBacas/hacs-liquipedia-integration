@@ -14,6 +14,8 @@ requirements pin that Core release.
 | `custom_components/liquipedia/coordinator.py` | Fetch team pages or a tournament on a shared five-minute interval, merge results and report coverage |
 | `custom_components/liquipedia/api.py` | Shared HTTP session, MediaWiki calls, request pacing, caching, tournament discovery and schedule parsing |
 | `custom_components/liquipedia/team_parser.py` | Parse the upcoming and ongoing match cards for a canonical team page |
+| `custom_components/liquipedia/rosters.py` | Read legacy and current page selections, derive roster names and unique IDs |
+| `custom_components/liquipedia/entity.py` | Shared device, entity identity, naming and availability |
 | `custom_components/liquipedia/sensor.py` and `binary_sensor.py` | Timestamp and explicit live state from the same coordinator snapshot |
 | `custom_components/liquipedia/strings.json` and `translations/` | Setup, options, entity, and error strings. Keep English and French keys in sync. |
 | `tests/` | Offline tests for the API, parsers, configuration, coordinator and entry lifecycle |
@@ -25,11 +27,18 @@ requirements pin that Core release.
   entity unique IDs use the config entry ID with `_upcoming_match` and
   `_match_running` suffixes. Verify older entries and options reloads when changing
   setup or entity registration.
-- Home Assistant shares one refresh across both entities. A successful empty
-  feed yields no upcoming match. A failed refresh of every source makes the
-  entities unavailable. With partial team data, the snapshot includes the failed
-  games. A positive live marker still turns the binary sensor on. Its state is
-  unknown if the readable games have no confirmed live match.
+- Team entries store `team_pages` as a mapping from wiki to a list of canonical
+  page titles. Read v1.3 string values as single-item lists. Options replace
+  the mapping. Each roster pair uses the entry ID, wiki, canonical title and
+  sensor suffix. Keep the global IDs unchanged. Only new team entries set
+  `disable_globals` to default the global pair to disabled in the registry.
+  Remove deselected roster IDs before refresh, even during an outage.
+- All entities share one refresh. Queue one page at a time per wiki through
+  the existing host-wide limiter. Keep a separate match list per roster and
+  deduplicate the global list across pages. A successful empty feed yields
+  no upcoming match and an off live sensor. Unreadable pages affect only their
+  own pairs. If all fail, the whole entry is unavailable. With partial data
+  the global live sensor is unknown unless any page confirms a live match.
 - Treat an explicit match status as evidence for live state. A scheduled time
   and a stream link provide no such evidence. Exclude explicitly live and
   finished matches from the next scheduled match.

@@ -8,7 +8,7 @@ on Liquipedia.
 - Find a team's matches automatically across League of Legends, Counter-Strike, Rocket League, and Valorant
 - Follow an ongoing tournament or one starting in the next 30 days, with an optional team filter
 - Keep manual Match Schedule page entry available for unlisted tournaments
-- Create one timestamp sensor for the next scheduled match
+- Track the next scheduled match separately for each roster, even within the same game
 - Create a match-running binary sensor when Liquipedia explicitly marks a match live
 - Expose the match title, both team names, tournament, and format as attributes
 
@@ -37,8 +37,10 @@ Go to **Settings → Devices & services → Add integration**, search for
 **Liquipedia Integration**, and choose a tracking mode.
 
 - **Follow a team.** Enter the team name and select one or more supported games.
-  Confirm which Liquipedia team page to follow in each game. Open the entry's
-  configuration to change the games or pages later.
+  For each game, select one or more Liquipedia pages. If a team is missing,
+  enter its page title manually, one title per line. Manual titles are added
+  to your selection. Open **Configure** on the entry to change games or pages.
+  Deselecting a page removes its two roster entities.
 - **Follow a tournament.** Choose a game and select an ongoing or upcoming
   tournament, or enter its schedule page manually. The team filter is optional.
   Enter the team's Liquipedia page title as it appears in the results (for
@@ -47,20 +49,39 @@ Go to **Settings → Devices & services → Add integration**, search for
 
 ## Usage
 
-Once configured, the integration provides a timestamp sensor whose state is the
-scheduled start time of the next match. It also provides a match-running binary
-sensor. That entity switches on when the source explicitly marks a tracked
-match as live. Match details are exposed as attributes including `title`,
-`team1`, `team2`, `tournament`, and `best_of`.
+### Team tracking
 
-Team tracking uses each selected team's upcoming and ongoing match list. The
-next match is the earliest one reported across the selected games. It includes
-the game and opponent in its attributes. Liquipedia caches team pages, so their
-matches and live indicators can lag behind the main ticker. When a game fails
-to refresh, the `unavailable_games` attribute lists it. A confirmed live match still shows
-as on. If the remaining games report no live match, the live sensor state is
-unknown while the data is incomplete.
+One device represents the organization. Each selected team page gets an
+**Upcoming Match** timestamp and a **Match Running** binary sensor. The latter
+turns on only when Liquipedia explicitly marks a match as live. You can show
+different opponents or simultaneous live matches on the same dashboard.
 
+For example, to follow three Gentle Mates rosters, select **Valorant** and
+**Rocket League**. Under Valorant, select both the main and Game Changers
+pages if Liquipedia lists them separately. Under Rocket League, select the
+main page. This creates six roster entities. A separate roster requires its
+own team page with a match feed. Two aliases of the same page count once.
+
+**Upgrading from v1.3** keeps your existing selections and both organization-wide
+entities with their current IDs. The new roster entities appear automatically.
+For new organizations the two global entities are disabled by default.
+You can enable them on the device's entity list to see the earliest upcoming
+match and whether any selected roster is live.
+
+Roster attributes include `game`, `team_page` and `source_url`. When a match is
+present, details include the opponent, tournament, teams and format. The global
+entities also report `tracked_pages`, `unavailable_pages`, `unavailable_games`
+and `data_complete`. A failed page makes its own pair unavailable. Other
+rosters keep working, including those in the same game. With partial data,
+the global live sensor is on if a live match is confirmed and unknown otherwise.
+
+Liquipedia caches team pages, so updates may lag behind the main ticker.
+Uncached page requests are spaced at least 30 seconds apart. A first refresh
+of three pages can take over a minute.
+
+### Tournament tracking
+
+Each tournament keeps a single upcoming timestamp and live binary sensor.
 The list comes from the selected wiki’s tournament ticker, using a rolling
 30-day window. Finished tournaments are excluded. Selecting a tournament uses
 its embedded match table or an existing Match Schedule link; tournaments without

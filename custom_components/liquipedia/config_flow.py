@@ -14,6 +14,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import LiquipediaAPI, ScheduleNotFoundError, TeamNotFoundError
 from .const import (
+    CONF_DISABLE_GLOBALS,
     CONF_GAME,
     CONF_MODE,
     CONF_TEAM_FILTER,
@@ -27,6 +28,7 @@ from .const import (
     SUPPORTED_GAMES,
     TEAM_GAMES,
 )
+from .rosters import normalize_pages
 from .team_parser import normalize_title
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,8 +81,8 @@ class _TeamFlow(config_entries.ConfigEntryBaseFlow):
 
     def __init__(self) -> None:
         self._team_name = ""
-        self._existing_team_pages: dict[str, str] = {}
-        self._team_pages: dict[str, str] = {}
+        self._existing_team_pages: dict[str, list[str]] = {}
+        self._team_pages: dict[str, list[str]] = {}
         self._remaining_games: list[str] = []
         self._team_candidates: list[str] = []
         self._team_search_error: str | None = None
@@ -119,18 +121,16 @@ class _TeamFlow(config_entries.ConfigEntryBaseFlow):
         self._team_search_error = None
         self._team_candidates = []
         game = self._remaining_games[0]
-        if page := self._existing_team_pages.get(game):
-            self._team_candidates = [page]
-        else:
-            try:
-                self._team_candidates = await self._api_for_game(game).search_teams(
-                    self._team_name
-                )
-            except _API_ERRORS:
-                self._team_search_error = "cannot_search_team"
-            except Exception:
-                _LOGGER.exception("Unexpected error searching for Liquipedia teams")
-                self._team_search_error = "unknown"
+        try:
+            self._team_candidates = await self._api_for_game(game).search_teams(self._team_name)
+        except _API_ERRORS:
+            self._team_search_error = "cannot_search_team"
+        except Exception:
+            _LOGGER.exception("Unexpected error searching for Liquipedia teams")
+            self._team_search_error = "unknown"
+        self._team_candidates = list(dict.fromkeys(
+            [*self._existing_team_pages.get(game, []), *self._team_candidates]
+        ))
         return await self.async_step_team_page()
 
     async def async_step_team_page(
@@ -140,12 +140,19 @@ class _TeamFlow(config_entries.ConfigEntryBaseFlow):
         game = self._remaining_games[0]
         errors = {}
         if user_input is not None:
-            team_page = user_input.get(_CONF_TEAM_PAGE, "").strip()
-            team_match = user_input.get(_CONF_TEAM_MATCH)
-            page = None
-            if team_page:
+            pages = list(dict.fromkeys(user_input.get(_CONF_TEAM_MATCH, [])))
+            titles = user_input.get(_CONF_TEAM_PAGE, "").splitlines()
+            manual_pages = dict.fromkeys(normalize_title(title) for title in titles)
+            if any(page not in self._team_candidates for page in pages):
+                errors[_CONF_TEAM_MATCH] = "invalid_team_page"
+            else:
                 try:
-                    page = await self._api_for_game(game).resolve_team(team_page)
+                    for title in manual_pages:
+                        if not title or title in pages:
+                            continue
+                        page = await self._api_for_game(game).resolve_team(title)
+                        if page not in pages:
+                            pages.append(page)
                 except TeamNotFoundError:
                     errors[_CONF_TEAM_PAGE] = "invalid_team_page"
                 except _API_ERRORS:
@@ -153,13 +160,11 @@ class _TeamFlow(config_entries.ConfigEntryBaseFlow):
                 except Exception:
                     _LOGGER.exception("Unexpected error resolving a Liquipedia team page")
                     errors["base"] = "unknown"
-            elif team_match in self._team_candidates:
-                page = team_match
-            else:
+            if not errors and not pages:
                 field = _CONF_TEAM_MATCH if self._team_candidates else _CONF_TEAM_PAGE
                 errors[field] = "invalid_team_page"
-            if page is not None:
-                self._team_pages[game] = page
+            if not errors:
+                self._team_pages[game] = pages
                 self._remaining_games.pop(0)
                 return await self._async_next_team_game()
         elif self._team_search_error:
@@ -170,15 +175,21 @@ class _TeamFlow(config_entries.ConfigEntryBaseFlow):
             fields[vol.Optional(_CONF_TEAM_MATCH)] = selector.SelectSelector(
                 selector.SelectSelectorConfig(
                     options=self._team_candidates,
+                    multiple=True,
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             )
-            fields[vol.Optional(_CONF_TEAM_PAGE)] = str
-        else:
-            fields[vol.Required(_CONF_TEAM_PAGE)] = str
+        manual_field = vol.Optional if self._team_candidates else vol.Required
+        fields[manual_field(_CONF_TEAM_PAGE)] = selector.TextSelector(
+            selector.TextSelectorConfig(multiline=True)
+        )
         suggested = user_input
-        if user_input is None and len(self._team_candidates) == 1:
-            suggested = {_CONF_TEAM_MATCH: self._team_candidates[0]}
+        if user_input is None:
+            saved = self._existing_team_pages.get(game, [])
+            if saved:
+                suggested = {_CONF_TEAM_MATCH: saved}
+            elif len(self._team_candidates) == 1:
+                suggested = {_CONF_TEAM_MATCH: [self._team_candidates[0]]}
         return self.async_show_form(
             step_id="team_page",
             data_schema=self.add_suggested_values_to_schema(vol.Schema(fields), suggested),
@@ -246,6 +257,7 @@ class ConfigFlow(_TeamFlow, config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_MODE: MODE_TEAM,
                 CONF_TEAM_NAME: self._team_name,
                 CONF_TEAM_PAGES: self._team_pages,
+                CONF_DISABLE_GLOBALS: True,
             },
         )
 
@@ -402,7 +414,7 @@ class LiquipediaOptionsFlow(_TeamFlow, config_entries.OptionsFlowWithReload):
         settings = {**entry.data, **entry.options}
         if settings.get(CONF_MODE) == MODE_TEAM:
             self._team_name = settings[CONF_TEAM_NAME]
-            self._existing_team_pages = settings[CONF_TEAM_PAGES]
+            self._existing_team_pages = normalize_pages(settings.get(CONF_TEAM_PAGES, {}))
             return await self.async_step_team_games(user_input)
         if user_input is not None:
             team_filter = user_input.get(CONF_TEAM_FILTER, "").strip()
